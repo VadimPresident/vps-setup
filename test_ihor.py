@@ -19,6 +19,7 @@ import tempfile
 import time
 import urllib.parse
 import uuid
+from itertools import product
 from pathlib import Path
 from unittest.mock import patch
 
@@ -480,6 +481,11 @@ def run():
               "path": "/finland-test", "host": "", "spx": "/", "flow": "", "pqv": ""}
     prefix = f"vless://{upstream_id}@{ih.FINLAND_IP}:{ih.FINLAND_PORT}?"
     link = prefix + urllib.parse.urlencode(params, quote_via=urllib.parse.quote) + "#synthetic"
+    original_query = prefix + urllib.parse.urlencode({k: v for k, v in params.items() if k != "mode"},
+                                                      quote_via=urllib.parse.quote)
+    metadata = {"support-x25519mlkem768": "true", "x_padding_bytes": "100-1000",
+                "extra": '{"mode":"stream-one","xPaddingBytes":"100-1000"}'}
+    original = original_query + "&" + urllib.parse.urlencode(metadata) + "#synthetic export"
     address, relay = ih.parse_link(link)
     assert address == ih.FINLAND_IP
     assert ih.parse_link(link.replace(ih.FINLAND_IP, ih.SITE)) == (ih.SITE, relay)
@@ -601,12 +607,23 @@ def run():
             assert not any(ih.lexists(p) for p in (base, service, wants)) and not states["active"]
             states["fail_probe"] = False
             events.clear()
-            ih.install()
+            with patch.object(ih, "terminal_prompt", return_value=original) as pasted, \
+                 patch.object(ih, "preflight_network", wraps=ih.preflight_network) as preflight, \
+                 patch.object(ih, "download_xray", wraps=ih.download_xray) as download, \
+                 contextlib.redirect_stderr(io.StringIO()) as errors:
+                ih.install()
+            pasted.assert_called_once_with()
+            preflight.assert_called_once_with(address)
+            download.assert_called_once_with()
+            assert not errors.getvalue()
             assert events == ["daemon-reload", "start", "probe", "enable"]
             assert all(stat.S_IMODE((base / k).stat().st_mode) == 0o600 for k in ("config.json", "profile.txt", "receipt.json"))
             shown = ih.ownership().decode()
             assert all(secret not in shown and secret not in silent.getvalue() for secret in (upstream_id, upstream_pub))
             assert shown.strip() not in silent.getvalue()
+            saved = "".join(p.read_text() for p in (base / "config.json", base / "receipt.json", service))
+            assert all(value not in silent.getvalue() + shown + saved for value in (
+                original, link.partition("#")[0], "synthetic export", *metadata))
             foreign.write_text("unrelated")
             assert "чужой юнит" in refused(ih.remove) and foreign.read_text() == "unrelated" and states["active"]
             foreign.unlink()
@@ -616,8 +633,54 @@ def run():
             service.symlink_to(root / "missing")
             assert "существует" in refused(ih.install) and service.is_symlink()
             service.unlink()
+
+            for values in product((None, "", "auto", "stream-one"), (None, "true"), (None, "100-1000"),
+                                  (None, "", "{}", '{"mode":"stream-one"}', metadata["extra"])):
+                query = urllib.parse.urlencode({k: v for k, v in zip(("mode", *metadata), values) if v is not None})
+                export = original_query + ("&" + query if query else "") + "#synthetic export"
+                assert ih.parse_link(export, install_input=True) == (address, relay)
+            assert ih.parse_link(original_query + "&%6dode=%61uto", install_input=True) == (address, relay)
+            assert ih.parse_link(original.replace(ih.FINLAND_IP, ih.SITE), install_input=True) == (ih.SITE, relay)
+            assert ih.parse_link(original.ljust(4094), install_input=True) == (address, relay)
+            for wrong in (original_query, original_query + "&mode=", link + " export",
+                          link.partition("#")[0] + "&" + urllib.parse.urlencode(metadata)):
+                refused(lambda: ih.parse_link(wrong))
+
+            export_uri = original.partition("#")[0]
+            bad_exports = [original_query + "&" + urllib.parse.urlencode({key: value}) for key, value in (
+                ("mode", "stream-up"), ("support-x25519mlkem768", "True"), ("x_padding_bytes", "100-999"),
+                ("extra", '{"mode":"auto"}'), ("extra", '{"mode": "stream-one"}'),
+                ("extra", '{"mode":"stream-one","xPaddingBytes":"1-2"}'),
+                ("extra", '{"mode":"stream-one","unknown":{}}'), ("unknown", ""),
+            )] + [
+                original_query + "&mode", original_query + "&mode=%6", original_query + "&mode=%FF",
+                original_query + "&mode=auto" * 25, original.ljust(4095),
+                original + "\t", original + "\n", original + "\x7f", original + "\u00a0",
+                export_uri.replace("vless://", "vless://\r"),
+                export_uri.replace(ih.FINLAND_IP, ih.IHOR_IP),
+                export_uri.replace(f":{ih.FINLAND_PORT}?", ":443?"),
+                export_uri.replace("type=xhttp", "type=grpc"), export_uri.replace("security=reality", "security=tls"),
+                export_uri.replace(upstream_pub, "A" * 43), export_uri.replace("host=&", "host=evil%0Ahost.com&"),
+                export_uri.replace("path=%2F", "path= %2F"), export_uri.replace("path=%2F", "path=%252F"),
+                export_uri.replace(upstream_id, str(uuid.UUID(int=0))),
+            ]
+            duplicates = [original_query + "&mode=auto&%6dode=auto", export_uri + "&%65xtra=",
+                          export_uri + "&%73upport-x25519mlkem768=true", export_uri + "&x%5fpadding_bytes=100-1000",
+                          export_uri + "&%74ype=xhttp"]
+            before = events[:]
+            with patch.object(ih, "preflight_network") as net, patch.object(ih, "download_xray") as fetch:
+                for wrong in bad_exports + duplicates:
+                    with patch.object(ih, "terminal_prompt", return_value=wrong) as pasted:
+                        err = refused(ih.install)
+                    pasted.assert_called_once_with()
+                    assert ih._stage is ih.Stage.INPUT and all(value not in err for value in (upstream_id, upstream_pub))
+                    assert err.startswith("В ссылке Finland повторяются" if wrong in duplicates else "Не поддерживается")
+                net.assert_not_called()
+                fetch.assert_not_called()
+            assert events == before and not states["active"] and not any(ih.lexists(p) for p in (base, service, wants))
             report_cli(root, link, events, probe)
         assert ih.trusted_directory is trust
+        print("OK: один исходный экспорт, тот же relay и одна установка; строгий разбор и отказы до сетевых операций.")
         print("OK: mock systemd — старт → проба → enable; отказ пробы → stop/откат; remove и защита чужого drop-in/битой ссылки.")
         print("OK: локальные пины и стадии сети; CLI и изолированный Git: 14 веток с одним JSON, прерывания push/readback, неполное подтверждение и отсутствие ключа.")
         print("OK: четыре провокации SIGHUP — два финальных опроса, вход в откат и уборка успешной пробы; верный отчёт, без повторов и лишних эффектов.")

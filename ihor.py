@@ -117,12 +117,13 @@ def web_path(value):
             and re.fullmatch(r"/[A-Za-z0-9._~!$&'()*+,;=:@/?\[\]-]*", value))
 
 
-def parse_link(link):
+def parse_link(link, *, install_input=False):
     bad = "Не поддерживается формат ссылки Finland: нужна VLESS + REALITY + XHTTP, режим stream-one."
-    need(0 < len(link) <= 4094 and link.startswith("vless://") and not any(
-        c.isspace() or not c.isprintable() for c in link), bad)
+    need(0 < len(link) <= 4094 and link.startswith("vless://"), bad)
+    uri, _, label = link.partition("#") if install_input else (link, "", "")
+    need(label.isprintable() and not any(c.isspace() or not c.isprintable() for c in uri), bad)
     try:
-        url = urllib.parse.urlsplit(link)
+        url = urllib.parse.urlsplit(uri)
         authority = re.fullmatch(rf"({UUID})@({re.escape(FINLAND_IP)}|{re.escape(SITE)}):{FINLAND_PORT}", url.netloc)
         need(authority is not None and url.path in ("", "/") and url.query.isascii()
              and not re.search(r"%(?![\da-fA-F]{2})", url.query), bad)
@@ -134,6 +135,16 @@ def parse_link(link):
     need(uuid.UUID(uid).int != 0, bad)
     p = dict(pairs)
     need(len(pairs) == len(p), "В ссылке Finland повторяются параметры.")
+    if install_input:
+        if p.get("mode", "") in ("", "auto"):
+            p["mode"] = "stream-one"
+        for key, values in {
+            "support-x25519mlkem768": ("true",),
+            "x_padding_bytes": ("100-1000",),
+            "extra": ('{"mode":"stream-one"}', '{"mode":"stream-one","xPaddingBytes":"100-1000"}'),
+        }.items():
+            if p.get(key) in values:
+                del p[key]
     required = {"type": "xhttp", "security": "reality", "mode": "stream-one"}
     defaults = {"encryption": ("none",), "flow": ("",), "pqv": ("",), "extra": ("", "{}")}
     need(all(p.get(k) == v for k, v in required.items())
@@ -373,7 +384,7 @@ def terminal_prompt():
             try:
                 termios.tcsetattr(tty, termios.TCSAFLUSH, hidden)
                 need(not termios.tcgetattr(tty)[3] & mask, "Не удалось отключить отображение ввода.")
-                tty.write("Вставьте личную ссылку Finland (ввод скрыт) и нажмите Enter: ".encode())
+                tty.write("Вставьте исходную личную ссылку Finland (ввод скрыт) и нажмите Enter: ".encode())
                 # Linux ICANON отбрасывает хвост строки длиной более 4096 байт.
                 data = tty.readline(4096)
                 need(data.endswith(b"\n") and 1 < len(data) < 4096, "Ссылка не введена полностью или слишком длинная.")
@@ -696,7 +707,7 @@ def install():
     stage(Stage.EXISTING)
     absent()
     stage(Stage.INPUT)
-    address, relay = parse_link(terminal_prompt())
+    address, relay = parse_link(terminal_prompt(), install_input=True)
     preflight_network(address)
     stage(Stage.DOWNLOAD)
     notice("Проверки сети пройдены. Загружается закреплённый Xray…")
